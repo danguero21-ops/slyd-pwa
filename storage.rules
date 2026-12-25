@@ -1,0 +1,58 @@
+rules_version = '2';
+// SLYD Cloud Storage Security Rules (Phase 1 — DEC-006)
+//
+// Separation of media buckets/prefixes:
+//   /public_photos/{userId}/{fileName} — public profile photos (owner upload, authed read)
+//   /private_vault/{userId}/{fileName} — private vault photos (owner upload; NEVER publicly readable — server signed URLs only)
+//   /chat_media/{chatId}/{fileName}    — chat attachments (authenticated upload via size/type check; signed URLs / server auth preferred)
+//   /verification/{userId}/{fileName}  — SlyD Shield verification selfies (STRICTLY server-only via Admin SDK)
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Deny everything by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidImage() {
+      return request.resource != null &&
+             request.resource.size > 0 &&
+             request.resource.size <= 5 * 1024 * 1024 &&
+             request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+
+    // Public profile photos
+    match /public_photos/{userId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isOwner(userId) && isValidImage();
+      allow delete: if isOwner(userId);
+    }
+
+    // Private photo vault: owner can upload/read/delete; other users MUST use short-lived server-signed URLs
+    match /private_vault/{userId}/{fileName} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidImage();
+      allow delete: if isOwner(userId);
+    }
+
+    // Chat media: direct client read denied to prevent predictable URL leakage; serve via signed URLs
+    match /chat_media/{chatId}/{fileName} {
+      allow read: if false;
+      allow create: if isSignedIn() && isValidImage();
+      allow delete: if false;
+    }
+
+    // SlyD Shield verification selfies: strictly server-only (Admin SDK)
+    match /verification/{userId}/{fileName} {
+      allow read, write: if false;
+    }
+  }
+}

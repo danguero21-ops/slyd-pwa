@@ -1,0 +1,328 @@
+rules_version = '2';
+// SLYD Target Security Rules (v2 Schema — Phase 1)
+//
+// IMPORTANT:
+// - DO NOT deploy this file to production `slyd-6a0a9` yet.
+// - Legacy `firestore.rules` remains untouched for production safety.
+// - Deploy/test this file strictly on Firebase Emulator or an isolated staging project
+//   until the Phase 2 migration from legacy `users/{uid}` is backed up and approved.
+//
+// Schema separation:
+//   users_public       — safe discovery fields only (NO email, NO exact GPS, NO selfies, NO billing)
+//   users_private      — owner-only sensitive info (email, exact location, preferences, subscription)
+//   users_verification — server-only biometric verification records
+//   blocks             — deterministic {blockerId}_{blockedId} edges (server-managed)
+//   interactions       — likes, superLikes, views, privateVaultGrants (server-managed)
+//   matches            — deterministic sorted {uidA}_{uidB} edges (server-managed)
+//   chats / messages   — participants only; bidirectional block enforced; no message text tampering
+//   payments           — server-only Stripe webhook ledger (read: owner/admin)
+//   reports            — validated creation; admin moderation only
+//   audit_logs         — append-only via Admin SDK (read: admin)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Strictly Firebase Auth Custom Claims (DEC-018) — NO hardcoded emails, NO user doc lookup
+    function isAdmin() {
+      return isEmailVerified() && request.auth.token.role == 'admin';
+    }
+
+    function isBlockedPair(uidA, uidB) {
+      return exists(/databases/$(database)/documents/blocks/$(uidA + '_' + uidB)) ||
+             exists(/databases/$(database)/documents/blocks/$(uidB + '_' + uidA));
+    }
+
+    // Fields on users_public that ONLY Admin SDK / trusted backend may write
+    function serverControlledPublicFieldsUnchanged() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'id',
+        'isVerified',
+        'isShieldVerified',
+        'shieldVerifiedAt',
+        'isDisabled',
+        'isAdmin',
+        'isSelfieExempt',
+        'isPremium'
+      ]);
+    }
+
+    // Fields on users_public forbidden from ever being stored in public doc
+    function hasNoSensitivePublicFields(data) {
+      return !data.keys().hasAny([
+        'email',
+        'coordinates',
+        'exactLocation',
+        'referenceSelfieUrl',
+        'blockedUsers',
+        'profileNotes',
+        'savedPhrases',
+        'paymentMethod',
+        'stripeCustomerId',
+        'subscription',
+        'lastPaymentId',
+        'unlockedPrivateUsers',
+        'privatePhotoUrls'
+      ]);
+    }
+
+    match /users_public/{userId} {
+      // Discovery must move server-side for reciprocal Ready Now; direct reads limited to owner
+      // or non-blocked verified users until server discovery projection fully replaces client reads.
+      allow get: if isOwner(userId) ||
+                    isAdmin() ||
+                    (isEmailVerified() && !isBlockedPair(request.auth.uid, userId));
+      allow list: if isAdmin();
+
+      // Profile creation must not self-grant verification, admin, exemption, or premium flags
+      allow create: if isOwner(userId) &&
+                       hasNoSensitivePublicFields(request.resource.data) &&
+                       request.resource.data.id == userId &&
+                       request.resource.data.name is string &&
+                       request.resource.data.name.size() >= 1 &&
+                       request.resource.data.name.size() <= 100 &&
+                       request.resource.data.age is number &&
+                       request.resource.data.age >= 18 &&
+                       (!('isVerified' in request.resource.data) || request.resource.data.isVerified == false) &&
+                       (!('isShieldVerified' in request.resource.data) || request.resource.data.isShieldVerified == false) &&
+                       (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == false) &&
+                       (!('isSelfieExempt' in request.resource.data) || request.resource.data.isSelfieExempt == false) &&
+                       (!('isPremium' in request.resource.data) || request.resource.data.isPremium == false) &&
+                       (!('isDisabled' in request.resource.data) || request.resource.data.isDisabled == false);
+
+      allow update: if isOwner(userId) &&
+                       hasNoSensitivePublicFields(request.resource.data) &&
+                       serverControlledPublicFieldsUnchanged() &&
+                       request.resource.data.name is string &&
+                       request.resource.data.name.size() >= 1 &&
+                       request.resource.data.name.size() <= 100 &&
+                       request.resource.data.age is number &&
+                       request.resource.data.age >= 18;
+
+      // Account deletion must flow through DELETE /api/account (Admin SDK)
+      allow delete: if false;
+    }
+
+    // Owner-only private account data; billing/moderation/trust fields strictly Admin SDK only
+    function serverControlledPrivateFieldsUnchanged() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+        'isPremium',
+        'premiumPlan',
+        'premiumSince',
+        'premiumExpiresAt',
+        'subscription',
+        'stripeCustomerId',
+        'paymentMethod',
+        'lastPaymentId',
+        'isAdmin',
+        'isSelfieExempt',
+        'isDisabled',
+        'messagingDisabled',
+        'mediaDisabled',
+        'isVerified',
+        'isShieldVerified',
+        'shieldVerifiedAt',
+        'lastVerifiedAt'
+      ]);
+    }
+
+    match /users_private/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       !request.resource.data.keys().hasAny([
+                         'isPremium',
+                         'premiumPlan',
+                         'premiumSince',
+                         'premiumExpiresAt',
+                         'subscription',
+                         'stripeCustomerId',
+                         'paymentMethod',
+                         'lastPaymentId',
+                         'isAdmin',
+                         'isSelfieExempt',
+                         'isDisabled',
+                         'messagingDisabled',
+                         'mediaDisabled',
+                         'isVerified',
+                         'isShieldVerified',
+                         'shieldVerifiedAt',
+                         'lastVerifiedAt'
+                       ]);
+
+      allow update: if isOwner(userId) && serverControlledPrivateFieldsUnchanged();
+      allow delete: if false;
+    }
+
+    // Strictly server-only (Admin SDK) — never readable or writable by clients
+    match /users_verification/{userId} {
+      allow read, write: if false;
+    }
+
+    // Server-managed bidirectional block edges ({blockerId}_{blockedId})
+    match /blocks/{edgeId} {
+      allow get: if isSignedIn() && (
+                    resource.data.blockerId == request.auth.uid ||
+                    isAdmin()
+                  );
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // Server-managed social graph & private vault grants (eliminates cross-user tampering!)
+    match /interactions/{interactionId} {
+      allow get: if isSignedIn() && (
+                    resource.data.actorId == request.auth.uid ||
+                    resource.data.targetId == request.auth.uid ||
+                    isAdmin()
+                  );
+      allow list: if false;
+      allow write: if false;
+    }
+
+    match /matches/{matchId} {
+      allow get: if isSignedIn() && (
+                    request.auth.uid in resource.data.participants ||
+                    isAdmin()
+                  );
+      allow list: if isSignedIn() && request.auth.uid in resource.data.participants;
+      allow write: if false;
+    }
+
+    // Messaging: participants only; email verified; bidirectional block check; NO admin unrestricted browsing (DEC-012)
+    match /chats/{chatId} {
+      function validTwoParticipants(list) {
+        return list is list &&
+               list.size() == 2 &&
+               list[0] is string &&
+               list[1] is string &&
+               list[0] != list[1];
+      }
+
+      function otherParticipant(list) {
+        return list[0] == request.auth.uid ? list[1] : list[0];
+      }
+
+      allow get: if isEmailVerified() &&
+                    resource != null &&
+                    request.auth.uid in resource.data.participants;
+      allow list: if isEmailVerified() &&
+                     request.auth.uid in resource.data.participants;
+
+      allow create: if isEmailVerified() &&
+                       validTwoParticipants(request.resource.data.participants) &&
+                       request.auth.uid in request.resource.data.participants &&
+                       !isBlockedPair(
+                         request.resource.data.participants[0],
+                         request.resource.data.participants[1]
+                       );
+
+      allow update: if isEmailVerified() &&
+                       request.auth.uid in resource.data.participants &&
+                       request.resource.data.participants == resource.data.participants &&
+                       !isBlockedPair(
+                         resource.data.participants[0],
+                         resource.data.participants[1]
+                       );
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        function parentChat() {
+          return get(/databases/$(database)/documents/chats/$(chatId)).data;
+        }
+
+        function isChatParticipant() {
+          return isEmailVerified() &&
+                 request.auth.uid in parentChat().participants;
+        }
+
+        function isNotBlockedInChat() {
+          let p = parentChat().participants;
+          return !isBlockedPair(p[0], p[1]);
+        }
+
+        allow get, list: if isChatParticipant();
+
+        allow create: if isChatParticipant() &&
+                         isNotBlockedInChat() &&
+                         request.resource.data.senderId == request.auth.uid &&
+                         request.resource.data.receiverId in parentChat().participants &&
+                         request.resource.data.receiverId != request.auth.uid &&
+                         request.resource.data.text is string &&
+                         request.resource.data.text.size() <= 5000 &&
+                         request.resource.data.timestamp == request.time;
+
+        // Only the receiver may mark read status; nobody may rewrite another user's message text/media/location
+        allow update: if isChatParticipant() &&
+                         isNotBlockedInChat() &&
+                         resource.data.receiverId == request.auth.uid &&
+                         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']) &&
+                         request.resource.data.isRead == true;
+
+        // Only sender may unsend their own message
+        allow delete: if isChatParticipant() && resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    // Payments & Stripe event dedup: strictly Admin SDK writes
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    match /stripe_events/{eventId} {
+      allow read, write: if false;
+    }
+
+    // Structured reports (Slyd-app reason enum pattern)
+    match /reports/{reportId} {
+      allow create: if isEmailVerified() &&
+                       request.resource.data.reporterId == request.auth.uid &&
+                       request.resource.data.reportedUserId is string &&
+                       request.resource.data.reportedUserId != request.auth.uid &&
+                       request.resource.data.reason in [
+                         'spam',
+                         'inappropriate',
+                         'harassment',
+                         'fake_profile',
+                         'underage',
+                         'other'
+                       ] &&
+                       request.resource.data.status == 'pending' &&
+                       (!('details' in request.resource.data) ||
+                         (request.resource.data.details is string &&
+                          request.resource.data.details.size() <= 2000));
+      allow get, list, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Immutable audit trail (Admin SDK writes only; read: admin)
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /system/{settingId} {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+  }
+}

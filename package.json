@@ -8,34 +8,46 @@
     "build": "vite build",
     "start": "node server.ts",
     "preview": "vite preview",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:rules": "vitest run tests/rules/firestore.v2.rules.test.ts"
   },
   "dependencies": {
-    "@eslint/js": "^10.0.1",
     "@google/genai": "^1.50.1",
     "@googlemaps/js-api-loader": "^2.1.1",
     "@react-google-maps/api": "^2.20.8",
     "@tailwindcss/vite": "^4.2.4",
     "express": "^5.2.1",
     "firebase": "^12.12.1",
+    "firebase-admin": "^14.7.0",
     "leaflet": "^1.9.4",
     "lucide-react": "^1.59.0",
+    "maplibre-gl": "^6.23.1",
     "motion": "^12.38.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "react-leaflet": "^5.0.0",
     "react-router-dom": "^7.13.0",
-    "tailwindcss": "^4.2.4"
+    "stripe": "^23.4.0",
+    "tailwindcss": "^4.2.4",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@firebase/rules-unit-testing": "^5.0.2",
     "@types/express": "^5.0.6",
     "@types/node": "^22.14.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.0.0",
     "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
     "tsx": "^4.23.13",
     "typescript": "~5.8.2",
     "vite": "^6.2.0",
-    "vite-plugin-pwa": "^2.0.0"
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2"
   }
 }

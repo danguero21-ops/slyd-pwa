@@ -1,0 +1,24 @@
+{
+  "firestore": {
+    "database": "REPLACE_WITH_STAGING_DATABASE_ID",
+    "rules": "firestore.v2.rules"
+  },
+  "storage": {
+    "rules": "storage.rules"
+  },
+  "emulators": {
+    "auth": {
+      "port": 9099
+    },
+    "firestore": {
+      "port": 8080
+    },
+    "storage": {
+      "port": 9199
+    },
+    "ui": {
+      "enabled": true,
+      "port": 4000
+    }
+  }
+}

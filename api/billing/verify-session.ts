@@ -1,70 +1,55 @@
-import {
-  SLYD_PLANS,
-  getStripeSecretKey
-} from "../_billing-shared.js";
+import { requireAuth } from "../_lib/auth.js";
+import { HttpError } from "../_lib/errors.js";
+import { createApiHandler } from "../_lib/http.js";
+import { logger } from "../_lib/logger.js";
+import { enforceRateLimit } from "../_lib/rateLimit.js";
+import { parseWithZod, verifySessionQuerySchema } from "../_lib/schemas.js";
+import { getStripeClient } from "../_lib/stripe.js";
 
-export default async function handler(req: any, res: any) {
-  if (req.method !== "GET") {
-    res.setHeader("Allow", "GET");
-    return res.status(405).json({ error: "Method not allowed" });
-  }
+export type SessionRetriever = (sessionId: string) => Promise<any>;
+let customSessionRetriever: SessionRetriever | null = null;
 
-  try {
-    const sessionId = String(req.query.session_id || "");
-    const planId = String(req.query.plan || "monthly");
-    const plan = SLYD_PLANS[planId] || SLYD_PLANS.monthly;
-    const secretKey = getStripeSecretKey();
-
-    if (sessionId && secretKey) {
-      const stripeRes = await fetch(
-        `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${secretKey}`
-          }
-        }
-      );
-      const sessionData: any = await stripeRes.json();
-      if (stripeRes.ok) {
-        if (
-          sessionData.payment_status === "paid" ||
-          sessionData.status === "complete"
-        ) {
-          const now = Date.now();
-          const matchedPlan =
-            SLYD_PLANS[sessionData.metadata?.planId || planId] || plan;
-          return res.status(200).json({
-            verified: true,
-            transactionId:
-              sessionData.subscription ||
-              sessionData.payment_intent ||
-              sessionData.id,
-            planId: matchedPlan.id,
-            amount: sessionData.amount_total
-              ? sessionData.amount_total / 100
-              : matchedPlan.price,
-            paymentMethod: "stripe_link",
-            premiumSince: now,
-            premiumExpiresAt: now + matchedPlan.durationDays * 86400000
-          });
-        } else {
-          return res.status(200).json({
-            verified: false,
-            status: sessionData.status || "open",
-            paymentStatus: sessionData.payment_status || "unpaid"
-          });
-        }
-      }
-    }
-
-    return res.status(200).json({
-      verified: false,
-      error: "Session not yet completed"
-    });
-  } catch (err: any) {
-    console.error("Stripe session verification error:", err);
-    return res
-      .status(500)
-      .json({ verified: false, error: "Could not verify Stripe session" });
-  }
+export function setSessionRetrieverForTests(fn: SessionRetriever | null): void {
+  customSessionRetriever = fn;
 }
+
+/**
+ * Read-only Stripe Checkout session status check.
+ * Entitlements are granted strictly by the verified Stripe webhook (/api/webhooks/stripe).
+ */
+export default createApiHandler(["GET"], async (req, res, { requestId }) => {
+  const user = await requireAuth(req);
+  await enforceRateLimit(req, res, {
+    namespace: "billing_verify_session",
+    identifier: user.uid,
+    limit: 30,
+    windowMs: 60_000
+  });
+
+  const { session_id: sessionId } = parseWithZod(verifySessionQuerySchema, req.query || {});
+
+  let session: any;
+  try {
+    session = customSessionRetriever
+      ? await customSessionRetriever(sessionId)
+      : await getStripeClient().checkout.sessions.retrieve(sessionId);
+  } catch (err) {
+    logger.warn("billing.verify_session_lookup_failed", { requestId, uid: user.uid, error: err });
+    throw new HttpError(404, "SESSION_NOT_FOUND", "Checkout session could not be verified");
+  }
+
+  const ownerUid = session?.client_reference_id || session?.metadata?.uid;
+  if (!ownerUid || ownerUid !== user.uid) {
+    throw new HttpError(403, "SESSION_FORBIDDEN", "Checkout session does not belong to the signed-in user");
+  }
+
+  const paid = session.payment_status === "paid" || session.payment_status === "no_payment_required";
+  res.status(200).json({
+    verified: paid && session.status === "complete",
+    status: session.status || "open",
+    paymentStatus: session.payment_status || "unpaid",
+    planId: session.metadata?.planId || null,
+    // Entitlement activation happens asynchronously via signed webhook
+    entitlementSource: "server_webhook"
+  });
+});

@@ -1,50 +1,70 @@
-export default async function handler(req: any, res: any) {
-  if (req.method !== 'GET') {
-    res.setHeader('Allow', 'GET');
-    return res.status(405).json({ error: 'Method not allowed', results: [] });
-  }
+import { requireAuth } from "../../_lib/auth.js";
+import { requireEnv } from "../../_lib/env.js";
+import { HttpError } from "../../_lib/errors.js";
+import { createApiHandler } from "../../_lib/http.js";
+import { logger } from "../../_lib/logger.js";
+import { enforceRateLimit } from "../../_lib/rateLimit.js";
+import { parseWithZod, placesSearchQuerySchema } from "../../_lib/schemas.js";
 
-  const apiKey = process.env.GOOGLE_MAPS_API_KEY;
-  if (!apiKey) return res.status(503).json({ error: 'Places search is not configured', results: [] });
+export default createApiHandler(["GET"], async (req, res, { requestId }) => {
+  const user = await requireAuth(req);
+  await enforceRateLimit(req, res, {
+    namespace: "places_search",
+    identifier: user.uid,
+    limit: 30,
+    windowMs: 60_000
+  });
 
-  const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 160) : '';
-  const lat = Number(req.query.lat);
-  const lng = Number(req.query.lng);
-  if (!query || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
-    return res.status(400).json({ error: 'A search phrase and valid coordinates are required', results: [] });
-  }
+  const query = parseWithZod(placesSearchQuerySchema, req.query || {});
+  const apiKey = requireEnv("GOOGLE_MAPS_API_KEY");
 
   try {
-    const placesResponse = await fetch('https://places.googleapis.com/v1/places:searchText', {
-      method: 'POST',
+    const placesResponse = await fetch("https://places.googleapis.com/v1/places:searchText", {
+      method: "POST",
       headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': apiKey,
-        'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.location,places.rating,places.userRatingCount,places.currentOpeningHours'
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": apiKey,
+        "X-Goog-FieldMask":
+          "places.id,places.displayName,places.formattedAddress,places.location,places.rating,places.userRatingCount,places.currentOpeningHours"
       },
       body: JSON.stringify({
-        textQuery: query,
-        locationBias: { circle: { center: { latitude: lat, longitude: lng }, radius: 5000 } }
+        textQuery: query.q,
+        locationBias: {
+          circle: {
+            center: { latitude: query.lat, longitude: query.lng },
+            radius: 5000
+          }
+        }
       })
     });
+
     if (!placesResponse.ok) {
-      console.error('Places API request failed with status', placesResponse.status);
-      return res.status(502).json({ error: 'Venue search is temporarily unavailable', results: [] });
+      logger.warn("places.upstream_error", { requestId, status: placesResponse.status });
+      throw new HttpError(502, "PLACES_UNAVAILABLE", "Venue search is temporarily unavailable");
     }
 
-    const data = await placesResponse.json();
-    const results = (Array.isArray(data.places) ? data.places : []).map((place: any) => ({
+    const data: any = await placesResponse.json();
+    const results = (Array.isArray(data.places) ? data.places : []).slice(0, 15).map((place: any) => ({
       place_id: place.id,
-      name: place.displayName?.text || 'Venue',
-      formatted_address: place.formattedAddress || '',
+      name: place.displayName?.text || "Venue",
+      formatted_address: place.formattedAddress || "",
       rating: place.rating,
       user_ratings_total: place.userRatingCount,
-      geometry: { location: { lat: place.location?.latitude, lng: place.location?.longitude } },
-      opening_hours: { open_now: place.currentOpeningHours?.openNow }
+      geometry: {
+        location: {
+          lat: place.location?.latitude,
+          lng: place.location?.longitude
+        }
+      },
+      opening_hours: {
+        open_now: place.currentOpeningHours?.openNow
+      }
     }));
-    return res.status(200).json({ results });
-  } catch (error) {
-    console.error('Places API request failed', error);
-    return res.status(502).json({ error: 'Venue search is temporarily unavailable', results: [] });
+
+    res.status(200).json({ results });
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    logger.error("places.search_failed", { requestId, error: err });
+    throw new HttpError(502, "PLACES_UNAVAILABLE", "Venue search is temporarily unavailable");
   }
-}
+});

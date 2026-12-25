@@ -1,94 +1,90 @@
-import {
-  SLYD_PLANS,
-  getStripeSecretKey
-} from "../_billing-shared.js";
+import { requireAuth } from "../_lib/auth.js";
+import { getPublicAppBaseUrl } from "../_lib/env.js";
+import { HttpError } from "../_lib/errors.js";
+import { getAdminDb } from "../_lib/firebaseAdmin.js";
+import { createApiHandler } from "../_lib/http.js";
+import { logger } from "../_lib/logger.js";
+import { enforceRateLimit } from "../_lib/rateLimit.js";
+import { createCheckoutSessionSchema, parseWithZod } from "../_lib/schemas.js";
+import { getConfiguredPriceId, getStripeClient, SLYD_PLANS } from "../_lib/stripe.js";
 
-export default async function handler(req: any, res: any) {
-  if (req.method !== "POST") {
-    res.setHeader("Allow", "POST");
-    return res.status(405).json({ error: "Method not allowed" });
-  }
+export default createApiHandler(["POST"], async (req, res, { requestId }) => {
+  const user = await requireAuth(req);
+  await enforceRateLimit(req, res, {
+    namespace: "billing_checkout_session",
+    identifier: user.uid,
+    limit: 10,
+    windowMs: 60_000
+  });
+
+  // Never trust caller-supplied userId or originUrl
+  const { planId } = parseWithZod(createCheckoutSessionSchema, req.body || {});
+  const plan = SLYD_PLANS[planId];
+  const baseUrl = getPublicAppBaseUrl();
+  const stripe = getStripeClient();
 
   try {
-    const {
-      userId,
-      userEmail,
-      userName,
-      planId = "monthly",
-      originUrl
-    } = req.body || {};
+    const db = getAdminDb();
+    const privateRef = db.collection("users_private").doc(user.uid);
+    const privateSnap = await privateRef.get();
+    const existingCustomerId = privateSnap.data()?.stripeCustomerId;
 
-    const plan = SLYD_PLANS[planId] || SLYD_PLANS.monthly;
-    if (!userId) {
-      return res.status(400).json({ error: "Authenticated user ID is required to subscribe with Stripe." });
-    }
+    const configuredPriceId = getConfiguredPriceId(planId);
+    const lineItem: any = configuredPriceId
+      ? { price: configuredPriceId, quantity: 1 }
+      : {
+          price_data: {
+            currency: "usd",
+            unit_amount: Math.round(plan.price * 100),
+            product_data: {
+              name: plan.name,
+              description: `Slyd+ Unlimited Membership (${plan.intervalLabel})`
+            },
+            recurring: {
+              interval: plan.stripeInterval,
+              interval_count: plan.stripeIntervalCount
+            }
+          },
+          quantity: 1
+        };
 
-    const secretKey = getStripeSecretKey();
-    const paymentLink = process.env.VITE_STRIPE_PAYMENT_LINK || "";
-
-    if (secretKey) {
-      const baseOrigin = originUrl || (req.headers.origin ? String(req.headers.origin) : "https://www.slyd.online");
-      const form = new URLSearchParams();
-      form.append("mode", "subscription");
-      form.append("success_url", `${baseOrigin}/?stripe_success=1&plan=${encodeURIComponent(plan.id)}&session_id={CHECKOUT_SESSION_ID}`);
-      form.append("cancel_url", `${baseOrigin}/?stripe_canceled=1`);
-      form.append("client_reference_id", userId);
-      if (userEmail && userEmail.includes("@")) {
-        form.append("customer_email", userEmail);
-      }
-      form.append("line_items[0][price_data][currency]", "usd");
-      form.append("line_items[0][price_data][unit_amount]", String(Math.round(plan.price * 100)));
-      form.append("line_items[0][price_data][product_data][name]", plan.name);
-      form.append("line_items[0][price_data][product_data][description]", `Slyd+ Unlimited Membership (${plan.intervalLabel})`);
-      form.append("line_items[0][price_data][recurring][interval]", plan.stripeInterval);
-      form.append("line_items[0][price_data][recurring][interval_count]", String(plan.stripeIntervalCount));
-      form.append("line_items[0][quantity]", "1");
-      form.append("metadata[userId]", userId);
-      form.append("metadata[userName]", userName || "");
-      form.append("metadata[planId]", plan.id);
-
-      const stripeRes = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${secretKey}`,
-          "Content-Type": "application/x-www-form-urlencoded"
-        },
-        body: form.toString()
-      });
-
-      const stripeData: any = await stripeRes.json();
-      if (stripeRes.ok && stripeData?.url) {
-        return res.status(200).json({
-          success: true,
-          mode: "stripe_hosted",
-          checkoutUrl: stripeData.url,
-          sessionId: stripeData.id,
-          planId: plan.id
-        });
-      } else if (stripeData?.error) {
-        console.error("Stripe Checkout Session API error:", stripeData.error);
-      }
-    }
-
-    if (paymentLink) {
-      const separator = paymentLink.includes("?") ? "&" : "?";
-      const linkWithParams = `${paymentLink}${separator}client_reference_id=${encodeURIComponent(userId)}${userEmail ? `&prefilled_email=${encodeURIComponent(userEmail)}` : ""}`;
-      return res.status(200).json({
-        success: true,
-        mode: "payment_link",
-        checkoutUrl: linkWithParams,
+    const session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      client_reference_id: user.uid,
+      ...(typeof existingCustomerId === "string" && existingCustomerId
+        ? { customer: existingCustomerId }
+        : user.email
+          ? { customer_email: user.email }
+          : {}),
+      line_items: [lineItem],
+      success_url: `${baseUrl}/?stripe_success=1&plan=${encodeURIComponent(plan.id)}&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${baseUrl}/?stripe_canceled=1`,
+      metadata: {
+        uid: user.uid,
         planId: plan.id
-      });
+      },
+      subscription_data: {
+        metadata: {
+          uid: user.uid,
+          planId: plan.id
+        }
+      }
+    });
+
+    if (!session.url) {
+      throw new HttpError(502, "STRIPE_SESSION_INVALID", "Unable to initialize Stripe Checkout URL");
     }
 
-    return res.status(200).json({
+    res.status(200).json({
       success: true,
-      mode: "embedded_card",
-      planId: plan.id,
-      message: "Proceeding with embedded Stripe card checkout."
+      mode: "stripe_hosted",
+      checkoutUrl: session.url,
+      sessionId: session.id,
+      planId: plan.id
     });
-  } catch (err: any) {
-    console.error("Stripe session creation error:", err);
-    return res.status(500).json({ error: "Unable to initialize Stripe session." });
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    logger.error("billing.create_session_failed", { requestId, uid: user.uid, error: err });
+    throw new HttpError(502, "STRIPE_UNAVAILABLE", "Unable to initialize Stripe Checkout session");
   }
-}
+});
