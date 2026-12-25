@@ -20,6 +20,32 @@
 
 ## Follow-Up Validation Summary (2026-12-24)
 
+### Phase 1 Remediation Status (`phase-1/security-foundation` — 2026-12-24)
+
+*(Production remains untouched — fixes below are implemented on `phase-1/security-foundation` and await staging/owner sign-off before deployment.)*
+
+- **`SEC-001` (Leaked Stripe key in `danguero21`):** **OPEN — Owner Action Required (`BLK-001`, `BLK-002`).** Cannot be rotated from repo code.
+- **`SEC-002` (Raw card collection):** **Remediated in branch** (custom card UI deleted; `/api/billing/checkout` returns `410`; Hosted Checkout only).
+- **`SEC-003` (Forged payments / client Slyd+):** **Remediated in branch** (signed idempotent `/api/webhooks/stripe`, read-only `verify-session` ownership check, client `isPremium` writes removed, locked in `firestore.v2.rules`). Live Test Mode E2E pending (`BLK-005`).
+- **`SEC-004` (Unauthenticated APIs):** **Remediated in branch** (Firebase ID token middleware, Zod validation, CORS allowlist, rate limiting, thin `server.ts` delegation).
+- **`SEC-005` (Map marker Stored XSS):** **Remediated in branch** (`createSafeProfileMarkerElement` + `sanitizeImageUrl` in `src/lib/safeUrl.ts`, zero `innerHTML`).
+- **`SEC-006` (Firestore rules):** **v2 rules authored in branch** (`firestore.v2.rules`, `storage.rules`, `tests/rules/firestore.v2.rules.test.ts`). Legacy prod `firestore.rules` untouched pending Phase 2 migration; emulator run blocked locally (`BLK-007`).
+- **`SEC-007` (`firebase.json` DB target):** **Partially remediated** (`firebase.staging.json` template added with explicit `"database"` placeholder); prod DB confirmation pending (`BLK-004`).
+- **`SEC-008` (Fail-open SlyD Shield):** **Remediated in branch** (`api/shield/verify.ts`, strict fail-closed parsing, `SlyDShieldVerification.tsx` + `VerificationGate.tsx` fail closed, Admin SDK writes only).
+- **`SEC-009` (Biometric disclosure mismatch):** **Remediated in branch** (explicit consent checkbox, accurate Gemini disclosure, `livenessGuarantee: false`, `public/privacy.html` updated). Formal legal review recommended before launch.
+- **`SEC-010` / `SEC-015` (Exact GPS exposure & wrong-user fallback):** **Remediated in branch** (`api/_lib/locationPrivacy.ts` server-side coarse/HMAC projection; `ChatRoom.tsx` recipient fallback removed). Full server-side discovery cutover in Phase 2.
+- **`SEC-011` (Unilateral blocks & logout leak):** **Partially remediated in branch** (bidirectional block checks in `firestore.v2.rules` + `localStorage` cleared on logout). Server-side block edge API in Phase 2.
+- **`SEC-013` (Account deletion & private media):** **Remediated in branch** (`api/account/delete.ts` with prod safety gate + `storage.rules` private vault separation). Tested via unit mocks; live staging test pending (`BLK-003`).
+- **`SEC-014` (Unrestricted admin chat access):** **Remediated in branch** (`api/admin/chats.ts` restricted to reported threads + immutable `audit_logs` written before read; unrestricted direct admin chat read removed from `firestore.v2.rules`).
+- **`SEC-016` (Hardcoded admin email):** **Remediated in branch** (`requireAdmin` uses Custom Claims strictly; `App.tsx` auto-promotion removed; `scripts/set-admin-claim.ts` ready pending `DEC-018` admin list).
+- **`SEC-017` (Cross-user offline spoof):** **Removed in `firestore.v2.rules`.**
+- **`SEC-018` (Unpinned unpkg CDN MapLibre):** **Remediated in branch** (`maplibre-gl` bundled via npm).
+- **`SEC-019` (Chat listener leak):** **Remediated in branch** (`App.tsx` tracks & unsubscribes per-chat listeners).
+- **`SEC-021` (Simulated AI impersonation):** **Disabled in branch** (`api/ai/chat.ts` returns `410`; removed call in `ChatRoom.tsx`).
+- **`SEC-022` (HTTP security headers / CSP):** **Remediated in branch** (`vercel.json` headers configured).
+- **`SEC-023` (Staging prod fallback guard):** **Partially remediated** (`src/lib/firebase.ts` throws if `VITE_APP_ENV=staging` targets `slyd-6a0a9`).
+- **`SEC-024` (Dependency hygiene):** **Partially remediated** (`@eslint/js` moved to `devDependencies`; `eslint`, `vitest`, `@types/react`, `@types/react-dom` installed).
+
 Confidence legend:
 - **Confirmed:** Directly verified in current source code and/or local git history.
 - **Probable:** Strong static evidence, though exact exposure scope depends on external config or runtime state.
