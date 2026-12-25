@@ -106,42 +106,18 @@ const ChatRoom: React.FC<ChatRoomProps> = ({
           );
         },
         (err) => {
-          console.warn("Geolocation fallback to profile coords:", err);
+          // SEC-015: NEVER fall back to the recipient's profile.coordinates or a fake default!
+          console.warn("Geolocation unavailable:", err);
           setIsLocating(false);
           setShowLocationConfirm(false);
-          // Fallback to default/current profile coordinates if GPS permission prompt is dismissed
-          const fallbackLat = profile.coordinates?.lat || 34.0522;
-          const fallbackLng = profile.coordinates?.lng || -118.2437;
-          onSendMessage(
-            '📍 Shared meetup location',
-            undefined,
-            false,
-            {
-              lat: fallbackLat,
-              lng: fallbackLng,
-              address: 'Shared Meetup Point',
-              sharedAt: Date.now()
-            }
-          );
+          alert("Location permission is required to share your live meetup point. Enable location access in your browser settings or type a public venue name instead.");
         },
         { enableHighAccuracy: true, timeout: 8000 }
       );
     } else {
       setIsLocating(false);
       setShowLocationConfirm(false);
-      const fallbackLat = profile.coordinates?.lat || 34.0522;
-      const fallbackLng = profile.coordinates?.lng || -118.2437;
-      onSendMessage(
-        '📍 Shared meetup location',
-        undefined,
-        false,
-        {
-          lat: fallbackLat,
-          lng: fallbackLng,
-          address: 'Shared Meetup Point',
-          sharedAt: Date.now()
-        }
-      );
+      alert("Location sharing is not supported by this browser. You can type a public venue name in chat instead.");
     }
   };
 
@@ -211,18 +187,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({
     setPendingImage(null);
     setIsExpiringMode(false);
     setShowPhrasesTray(false);
-
-    // Server-proxied reply simulation for demo/mock bots
-    if (profile.id.startsWith('mock_')) {
-      setIsTyping(true);
-      try {
-        await getGeminiResponse(currentText, profile.name, profile.bio);
-      } catch (err) {
-        console.error('AI Error', err);
-      } finally {
-        setIsTyping(false);
-      }
-    }
+    // DEC-011: Simulated AI user impersonation in conversations is disabled.
   };
 
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {

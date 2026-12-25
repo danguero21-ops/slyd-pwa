@@ -92,6 +92,7 @@ export const SlyDShieldVerification: React.FC<SlyDShieldVerificationProps> = ({
   const [statusMessage, setStatusMessage] = useState('Position your face inside the shield frame');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [activeStream, setActiveStream] = useState<MediaStream | null>(null);
+  const [biometricConsentAccepted, setBiometricConsentAccepted] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -291,39 +292,48 @@ export const SlyDShieldVerification: React.FC<SlyDShieldVerificationProps> = ({
     reader.readAsDataURL(file);
   };
 
-  // Submit the captured selfie for verification
+  // Submit the captured selfie for strictly FAIL-CLOSED server-side verification
   const handleSubmitVerification = async () => {
     if (!capturedPhotoUrl) return;
 
-    setStep('analyzing');
-    setStatusMessage("Validating anti-catfish biometric baseline...");
-
-    const referencePhoto = user?.referenceSelfieUrl || user?.imageUrl;
-    let aiMatchSuccess = true;
-    let failureReason = '';
-
-    // If an existing reference photo is registered and is not default placeholder, verify match
-    if (referencePhoto && referencePhoto !== '/logo.png') {
-      try {
-        const verifyRes = await verifyIdentity(referencePhoto, capturedPhotoUrl);
-        if (!verifyRes.verified && verifyRes.confidence < 0.6) {
-          aiMatchSuccess = false;
-          failureReason = verifyRes.reason || "Selfie did not match your reference photo. Please retry with clear lighting.";
-        }
-      } catch (err) {
-        console.warn("AI verification service warning:", err);
-      }
-    }
-
-    if (!aiMatchSuccess && !isAdmin) {
+    if (!biometricConsentAccepted) {
+      setErrorMessage("Please accept the photo verification processing notice before submitting.");
       setStep('failed');
-      setErrorMessage(failureReason || "Facial verification could not confirm your selfie. Please retry with clear lighting.");
       return;
     }
 
-    // Verification PASSED!
+    const referencePhoto = user?.referenceSelfieUrl || user?.imageUrl;
+    if (!referencePhoto || referencePhoto === '/logo.png') {
+      setErrorMessage("A valid profile reference photo is required before completing SlyD Shield verification.");
+      setStep('failed');
+      return;
+    }
+
+    setStep('analyzing');
+    setStatusMessage("Checking your verification photo securely on the server...");
+
+    try {
+      const verifyRes = await verifyIdentity(referencePhoto, capturedPhotoUrl, {
+        biometricConsentAccepted: true,
+        challengeId: selectedChallenge.id
+      });
+      // FAIL-CLOSED: Only explicit server verified === true approves the check
+      if (verifyRes.verified !== true) {
+        setStep('failed');
+        setErrorMessage(
+          verifyRes.reason || "Verification could not confirm a match. Please retry in bright, even lighting."
+        );
+        return;
+      }
+    } catch {
+      setStep('failed');
+      setErrorMessage("Verification service is temporarily unavailable. Please try again.");
+      return;
+    }
+
+    // Verification PASSED on server!
     setStep('success');
-    setStatusMessage("SlyD Shield™ Biometric Verification Confirmed!");
+    setStatusMessage("SlyD Shield Verification Confirmed!");
 
     const now = Date.now();
     setTimeout(async () => {
@@ -333,8 +343,9 @@ export const SlyDShieldVerification: React.FC<SlyDShieldVerificationProps> = ({
           timestamp: now
         });
       } catch (err: any) {
-        console.error("Failed to persist verification:", err);
-        setErrorMessage(err.message || "Failed to save verification status.");
+        console.error("Failed to finish verification step:", err);
+        setErrorMessage(err.message || "Could not complete verification. Please retry.");
+        setStep('failed');
       }
     }, 1200);
   };
@@ -590,10 +601,10 @@ export const SlyDShieldVerification: React.FC<SlyDShieldVerificationProps> = ({
                 SlyD Shield Verified
               </h3>
               <p className="text-xs text-sky-400 font-bold uppercase tracking-wider">
-                100% Real Human • Zero Bots Guaranteed
+                Photo Match Completed
               </p>
               <p className="text-xs text-slate-400 max-w-xs mx-auto pt-2">
-                Your biometric baseline has been securely encrypted. Welcome to the authenticated SlyD network.
+                Your verification result has been saved securely by our server. Welcome to SlyD.
               </p>
             </div>
 
@@ -717,10 +728,23 @@ export const SlyDShieldVerification: React.FC<SlyDShieldVerificationProps> = ({
 
         {step === 'preview' && (
           <div className="space-y-2.5">
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-[11px] text-slate-300 leading-snug cursor-pointer">
+              <input
+                type="checkbox"
+                checked={biometricConsentAccepted}
+                onChange={(e) => setBiometricConsentAccepted(e.target.checked)}
+                className="mt-0.5 accent-sky-500"
+              />
+              <span>
+                I consent to SLYD sending my verification selfie and reference photo to our automated comparison provider (Google Gemini API) solely to check account match. This interim check is not definitive liveness detection.
+              </span>
+            </label>
+
             <button
               type="button"
               onClick={handleSubmitVerification}
-              className="w-full py-5 bg-sky-500 hover:bg-sky-400 text-white font-black rounded-2xl shadow-2xl shadow-sky-950/60 uppercase tracking-[0.2em] text-xs active:scale-[0.97] transition-all flex items-center justify-center gap-3"
+              disabled={!biometricConsentAccepted}
+              className="w-full py-5 bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-white font-black rounded-2xl shadow-2xl shadow-sky-950/60 uppercase tracking-[0.2em] text-xs active:scale-[0.97] transition-all flex items-center justify-center gap-3"
             >
               <CheckCircle2 className="w-5 h-5 text-white" />
               <span>Submit Selfie for Verification</span>
@@ -759,10 +783,10 @@ export const SlyDShieldVerification: React.FC<SlyDShieldVerificationProps> = ({
           </button>
         )}
 
-        {/* Security Trust Footnote */}
-        <div className="flex items-center justify-center gap-2 text-[10px] text-slate-500 font-semibold uppercase tracking-wider text-center pt-1">
-          <Lock className="w-3 h-3 text-sky-400" />
-          <span>Biometrics are encrypted & never shared with third parties</span>
+        {/* Accurate Privacy & Third-Party Processing Notice (DEC-004 / SEC-009) */}
+        <div className="flex items-center justify-center gap-2 text-[10px] text-slate-400 font-semibold text-center pt-1">
+          <Lock className="w-3 h-3 text-sky-400 shrink-0" />
+          <span>Processed securely server-side with Google Gemini API for photo comparison</span>
         </div>
       </div>
     </div>

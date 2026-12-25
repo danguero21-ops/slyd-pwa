@@ -109,7 +109,9 @@ const VerificationGate: React.FC<VerificationGateProps> = ({ user, isAdmin: prop
     }
 
     try {
-      const result = await verifyIdentity(referencePhoto, selfieUrl);
+      const result = await verifyIdentity(referencePhoto, selfieUrl, {
+        biometricConsentAccepted: true
+      });
       
       if (result.verified) {
         setStatus('success');
@@ -133,21 +135,12 @@ const VerificationGate: React.FC<VerificationGateProps> = ({ user, isAdmin: prop
         setStatus('capture');
       }
     } catch (err) {
-      console.error("AI Verification Error:", err);
-      // For network resilience, allow temporary pass
-      setError("AI verification service temporarily busy. Granting temporary access for today.");
-      setTimeout(() => {
-        onVerified({
-          ...user,
-          isVerified: true,
-          isShieldVerified: true,
-          shieldVerifiedAt: Date.now(),
-          lastVerifiedAt: Date.now(),
-          lastSelfieAttemptAt: Date.now(),
-          referenceSelfieUrl: user.referenceSelfieUrl || selfieUrl
-        });
-        clearCapturedData();
-      }, 2500);
+      console.error("Verification Error:", err);
+      // SEC-008: Fail closed — never grant temporary access on verification errors
+      setError("Verification service is temporarily unavailable. Please try again in a moment.");
+      clearCapturedData();
+      setStatus('capture');
+      setIsVerifying(false);
     } finally {
       setIsVerifying(false);
     }

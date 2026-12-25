@@ -231,40 +231,22 @@ const App: React.FC = () => {
     }
   }, [currentUser?.uid, myProfile?.id, requireSubscriptionForPlus]);
 
-  // Verify returning Stripe Hosted Checkout redirect (?stripe_success=1&session_id=...)
+  // Check returning Stripe Hosted Checkout redirect (?stripe_success=1&session_id=...)
+  // SEC-003: Read-only verification only — NEVER write isPremium: true from the browser!
+  // Actual entitlement is applied server-side by the signed Stripe webhook.
   useEffect(() => {
     if (typeof window === 'undefined' || !currentUser) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get('stripe_success') === '1') {
       const sessionId = params.get('session_id') || '';
-      const plan = params.get('plan') || 'monthly';
-      // Clean URL query params
       window.history.replaceState({}, '', window.location.pathname);
-      fetch(`/api/billing/verify-session?session_id=${encodeURIComponent(sessionId)}&plan=${encodeURIComponent(plan)}`)
-        .then(r => r.json())
-        .then(async (data) => {
-          if (data?.verified) {
-            const upgradeFields: Partial<UserProfile> = {
-              isPremium: true,
-              premiumPlan: data.planId || 'monthly',
-              premiumSince: data.premiumSince || Date.now(),
-              premiumExpiresAt: data.premiumExpiresAt || (Date.now() + 30 * 86400000),
-              paymentMethod: 'stripe_link',
-              lastPaymentId: data.transactionId
-            };
-            setIsPremium(true);
-            setMyProfile(prev => {
-              if (!prev) return null;
-              const next = { ...prev, ...upgradeFields };
-              saveCachedProfile(next);
-              return next;
-            });
-            if (!isQuotaExhausted()) {
-              updateDoc(doc(db, 'users', currentUser.uid), upgradeFields).catch(() => {});
-            }
-          }
-        })
-        .catch(() => {});
+      if (sessionId) {
+        currentUser.getIdToken().then((token) =>
+          fetch(`/api/billing/verify-session?session_id=${encodeURIComponent(sessionId)}`, {
+            headers: { Authorization: `Bearer ${token}` }
+          })
+        ).catch(() => {});
+      }
     }
   }, [currentUser]);
   const [presenceNow, setPresenceNow] = useState<number>(() => Date.now());
@@ -460,18 +442,8 @@ const App: React.FC = () => {
           setBlockedUserIds(prev => Array.from(new Set([...prev, ...data.blockedUsers!])));
         }
 
-        // Auto-promote hardcoded admin in database if not yet flagged
-        if (!isQuotaExhausted() && currentUser.email === 'danguero21@gmail.com' && (!data.isAdmin || !data.isSelfieExempt)) {
-          try {
-            await updateDoc(doc(db, 'users', currentUser.uid), {
-              isAdmin: true,
-              isSelfieExempt: true,
-              email: 'danguero21@gmail.com'
-            });
-          } catch (err) {
-            markQuotaExhausted(err);
-          }
-        }
+        // DEC-018 / SEC-016: Admin privileges are granted strictly via Firebase Auth Custom Claims server-side.
+        // Client-side email auto-promotion has been removed.
       }
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, `users/${currentUser.uid}`);
@@ -510,21 +482,28 @@ const App: React.FC = () => {
     return () => unsubscribe();
   }, [appState, currentUser]);
 
-  // Sync Chats
+  // Sync Chats — tracks and unsubscribes per-chat message listeners cleanly (SEC-019)
   useEffect(() => {
     if (!currentUser || appState !== 'main') return;
 
+    const messageUnsubs = new Map<string, () => void>();
     const chatsQuery = query(
       collection(db, 'chats'),
       where('participants', 'array-contains', currentUser.uid)
     );
 
     const unsubscribe = onSnapshot(chatsQuery, (snapshot) => {
+      const activeChatIds = new Set<string>();
+
       snapshot.docs.forEach(chatDoc => {
         const chatId = chatDoc.id;
+        activeChatIds.add(chatId);
+        if (messageUnsubs.has(chatId)) return;
+
         const otherUserId = chatDoc.data().participants.find((p: string) => p !== currentUser.uid);
-        
-        onSnapshot(query(
+        if (!otherUserId) return;
+
+        const msgUnsub = onSnapshot(query(
           collection(db, `chats/${chatId}/messages`),
           orderBy('timestamp', 'asc')
         ), (msgSnapshot) => {
@@ -536,25 +515,40 @@ const App: React.FC = () => {
               timestamp: data.timestamp?.toDate() || new Date()
             } as Message;
           });
-          
+
           setChats(prev => ({
             ...prev,
             [otherUserId]: messages
           }));
 
-          // Notify for new unread messages
           const lastMsg = messages[messages.length - 1];
           if (lastMsg && !lastMsg.isRead && lastMsg.senderId !== currentUser.uid) {
             setShowNotificationPulse(true);
             setTimeout(() => setShowNotificationPulse(false), 2000);
           }
         });
+
+        messageUnsubs.set(chatId, msgUnsub);
       });
+
+      // Unsubscribe listeners for chats no longer present
+      for (const [chatId, unsub] of messageUnsubs.entries()) {
+        if (!activeChatIds.has(chatId)) {
+          unsub();
+          messageUnsubs.delete(chatId);
+        }
+      }
     }, (error) => {
       handleFirestoreError(error, OperationType.LIST, 'chats');
     });
 
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      for (const unsub of messageUnsubs.values()) {
+        unsub();
+      }
+      messageUnsubs.clear();
+    };
   }, [currentUser, appState]);
 
   useEffect(() => {
@@ -1207,6 +1201,7 @@ const App: React.FC = () => {
     setVerifiedSelfieUrl('/logo.png');
     try {
       localStorage.removeItem('slyd_cached_profile');
+      localStorage.removeItem('slyd_blocked_users');
       if (currentUser?.uid) {
         localStorage.removeItem(`slyd_profile_${currentUser.uid}`);
       }
@@ -1320,6 +1315,16 @@ const App: React.FC = () => {
     setPremiumFeature(null);
     setActiveView('grid');
     setAppState('landing');
+
+    // Clear user-scoped local caches so shared devices never leak blocked users or profile data (SEC-011)
+    try {
+      localStorage.removeItem('slyd_blocked_users');
+      localStorage.removeItem('slyd_cached_profile');
+      if (uid) {
+        localStorage.removeItem(`slyd_profile_${uid}`);
+      }
+    } catch {}
+    setBlockedUserIds([]);
 
     // Fire-and-forget offline presence update with a short timeout so it never blocks logout
     if (uid && !isQuotaExhausted()) {
@@ -2309,43 +2314,10 @@ const App: React.FC = () => {
         userId={currentUser?.uid}
         userEmail={currentUser?.email || myProfile?.email || ''}
         userName={myProfile?.name || ''}
-        onUpgrade={async (paymentResult: UpgradePaymentResult) => {
-          const upgradeFields: Partial<UserProfile> = {
-            isPremium: true,
-            premiumPlan: paymentResult.planId,
-            premiumSince: paymentResult.premiumSince,
-            premiumExpiresAt: paymentResult.premiumExpiresAt,
-            paymentMethod: paymentResult.paymentMethod,
-            lastPaymentId: paymentResult.transactionId
-          };
-
-          setIsPremium(true);
-          setMyProfile(prev => {
-            if (!prev) return null;
-            const next = { ...prev, ...upgradeFields };
-            saveCachedProfile(next);
-            return next;
-          });
-
-          if (currentUser && !isQuotaExhausted()) {
-            try {
-              await updateDoc(doc(db, 'users', currentUser.uid), upgradeFields);
-              await addDoc(collection(db, 'payments'), {
-                userId: currentUser.uid,
-                userName: myProfile?.name || 'Member',
-                userEmail: currentUser.email || myProfile?.email || '',
-                planId: paymentResult.planId,
-                amount: paymentResult.amount,
-                currency: 'USD',
-                paymentMethod: paymentResult.paymentMethod,
-                transactionId: paymentResult.transactionId,
-                status: 'completed',
-                createdAt: Date.now()
-              }).catch(err => markQuotaExhausted(err));
-            } catch (error) {
-              handleFirestoreError(error, OperationType.UPDATE, `users/${currentUser.uid}`);
-            }
-          }
+        onUpgrade={async () => {
+          // SEC-003: Slyd+ entitlements are activated strictly by the signed server webhook.
+          // Client code never writes isPremium or payment records directly to Firestore.
+          setPremiumFeature(null);
         }}
         featureName={premiumFeature || 'Slyd+ Membership'} 
       />

@@ -1,3 +1,5 @@
+import { authFetch } from "../src/lib/authFetch";
+
 export interface GeminiResult {
   text: string;
 }
@@ -6,46 +8,18 @@ export interface VerificationResult {
   verified: boolean;
   confidence: number;
   reason: string;
+  livenessGuarantee?: boolean;
 }
 
 /**
- * Request AI chat response proxied via secure backend route.
- * Keeps the Gemini credential safely protected on the server.
+ * DEC-011: Simulated AI impersonation of real users is disabled.
  */
-export const getGeminiResponse = async (
-  userPrompt: string, 
-  profileName: string, 
-  profileBio: string
-): Promise<GeminiResult> => {
-  try {
-    const res = await fetch("/api/ai/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        prompt: userPrompt,
-        profileName,
-        profileBio
-      })
-    });
-
-    if (!res.ok) {
-      throw new Error(`Server returned ${res.status}`);
-    }
-
-    const data = await res.json();
-    return {
-      text: data.text || "Hey! Just saw your message. How are you?",
-    };
-  } catch (error) {
-    console.error("Proxied Gemini Chat Error:", error);
-    return { 
-      text: "Hey! Just saw your message. How are you?"
-    };
-  }
+export const getGeminiResponse = async (): Promise<GeminiResult> => {
+  throw new Error("Simulated AI user chat is disabled.");
 };
 
 /**
- * Request smart icebreakers proxied via secure backend route.
+ * Request clearly labeled AI icebreakers proxied via authenticated backend route.
  */
 export const getIcebreakers = async (
   profileName: string,
@@ -53,9 +27,8 @@ export const getIcebreakers = async (
   interests: string[]
 ): Promise<string[]> => {
   try {
-    const res = await fetch("/api/ai/icebreakers", {
+    const res = await authFetch("/api/ai/icebreakers", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         profileName,
         profileBio,
@@ -68,54 +41,65 @@ export const getIcebreakers = async (
     }
 
     const data = await res.json();
-    return data.icebreakers || [
-      `Hey ${profileName}, how's your day going?`,
-      `Saw your profile and wanted to say hi!`,
-      `Hey! What are you up to?`
-    ];
+    return Array.isArray(data.icebreakers) ? data.icebreakers : [];
   } catch (error) {
     console.error("Proxied Icebreaker Error:", error);
-    return [
-      `Hey ${profileName}, how's your day going?`,
-      `Saw your profile and wanted to say hi!`,
-      `Hey! What are you up to?`
-    ];
+    return [];
   }
 };
 
 /**
- * Request biometric face verification proxied via secure backend route.
+ * Request server-side face comparison via authenticated, fail-closed Shield endpoint.
+ * Note (DEC-004): Interim comparison is NOT definitive liveness detection.
  */
 export const verifyIdentity = async (
-  profileImageBase64: string, 
-  selfieImageBase64: string
+  profileImageBase64: string,
+  selfieImageBase64: string,
+  options: { biometricConsentAccepted: boolean; challengeId?: string }
 ): Promise<VerificationResult> => {
+  if (!options.biometricConsentAccepted) {
+    return {
+      verified: false,
+      confidence: 0,
+      reason: "Please accept the verification photo processing notice to continue.",
+      livenessGuarantee: false
+    };
+  }
+
   try {
-    const res = await fetch("/api/ai/verify", {
+    const res = await authFetch("/api/shield/verify", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         profileImage: profileImageBase64,
-        selfieImage: selfieImageBase64
+        selfieImage: selfieImageBase64,
+        challengeId: options.challengeId,
+        biometricConsentAccepted: true
       })
     });
 
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(`Server verification returned ${res.status}`);
+      return {
+        verified: false,
+        confidence: 0,
+        reason: data.error || data.reason || `Verification failed (${res.status}). Please retry.`,
+        livenessGuarantee: false
+      };
     }
 
-    const data = await res.json();
     return {
-      verified: Boolean(data.verified),
+      verified: data.verified === true,
       confidence: typeof data.confidence === "number" ? data.confidence : 0,
-      reason: data.reason || "Identity verification completed."
+      reason: typeof data.reason === "string" ? data.reason : "Verification could not be confirmed.",
+      livenessGuarantee: false
     };
   } catch (error) {
     console.error("Proxied Verification Error:", error);
-    return { 
-      verified: false, 
-      confidence: 0, 
-      reason: "Verification service temporarily unavailable. Please try again." 
+    return {
+      verified: false,
+      confidence: 0,
+      reason: "Verification service temporarily unavailable. Please try again.",
+      livenessGuarantee: false
     };
   }
 };

@@ -28,6 +28,14 @@ const firebaseConfig = {
     '(default)'
 };
 
+// Safety guard: never allow non-production staging builds to silently connect to production
+if (
+  import.meta.env.VITE_APP_ENV === 'staging' &&
+  firebaseConfig.projectId === 'slyd-6a0a9'
+) {
+  throw new Error('Unsafe configuration: staging build cannot target production Firebase project slyd-6a0a9');
+}
+
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);

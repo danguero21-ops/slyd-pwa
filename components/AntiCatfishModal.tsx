@@ -142,7 +142,9 @@ const AntiCatfishModal: React.FC<AntiCatfishModalProps> = ({
     setErrorMessage(null);
 
     try {
-      const result = await verifyIdentity(referencePhoto, selfieUrl);
+      const result = await verifyIdentity(referencePhoto, selfieUrl, {
+        biometricConsentAccepted: true
+      });
 
       if (result.verified) {
         setStatus('success');

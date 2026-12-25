@@ -1,12 +1,11 @@
 import React, { useState, useEffect } from 'react';
+import { authFetch } from '../src/lib/authFetch';
 import {
   Crown,
-  CreditCard,
   ShieldCheck,
   Sparkles,
   Lock,
   ArrowRight,
-  ChevronLeft,
   AlertCircle,
   EyeOff,
   SlidersHorizontal,
@@ -164,30 +163,18 @@ const PremiumPaywall: React.FC<PremiumPaywallProps> = ({
   userEmail = '',
   userName = ''
 }) => {
-  const [step, setStep] = useState<'overview' | 'checkout' | 'success'>('overview');
+  const [step, setStep] = useState<'overview' | 'success'>('overview');
   const [selectedPlanId, setSelectedPlanId] = useState<'weekly' | 'monthly' | 'quarterly' | 'annual'>('monthly');
   const [featureTab, setFeatureTab] = useState<'highlights' | 'compare'>('highlights');
 
-  // Card form state
-  const [cardholderName, setCardholderName] = useState(userName || '');
-  const [cardNumber, setCardNumber] = useState('');
-  const [expiry, setExpiry] = useState('');
-  const [cvc, setCvc] = useState('');
-  const [billingZip, setBillingZip] = useState('');
-
-  const [isProcessing, setIsProcessing] = useState(false);
   const [isStartingStripeHosted, setIsStartingStripeHosted] = useState(false);
   const [hostedSessionInfo, setHostedSessionInfo] = useState<{ checkoutUrl: string; sessionId: string; planId: string } | null>(null);
   const [stripeConfig, setStripeConfig] = useState<{
     stripeConfigured: boolean;
-    stripePaymentLink: string;
     stripeMode: string;
-    stripePublishableKey: string;
   }>({
-    stripeConfigured: true,
-    stripePaymentLink: '',
-    stripeMode: 'live',
-    stripePublishableKey: import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY || ''
+    stripeConfigured: false,
+    stripeMode: 'unconfigured'
   });
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [completedResult, setCompletedResult] = useState<UpgradePaymentResult | null>(null);
@@ -196,51 +183,43 @@ const PremiumPaywall: React.FC<PremiumPaywallProps> = ({
     if (isOpen) {
       setStep('overview');
       setErrorMsg(null);
-      setIsProcessing(false);
       setIsStartingStripeHosted(false);
       setHostedSessionInfo(null);
-      if (userName && !cardholderName) {
-        setCardholderName(userName);
-      }
       fetch('/api/billing/config')
         .then(r => r.json())
         .then(cfg => {
           if (cfg) {
             setStripeConfig({
               stripeConfigured: Boolean(cfg.stripeConfigured),
-              stripePaymentLink: cfg.stripePaymentLink || '',
-              stripeMode: cfg.stripeMode || 'live',
-              stripePublishableKey:
-                cfg.stripePublishableKey ||
-                import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY ||
-                ''
+              stripeMode: cfg.stripeMode || 'unconfigured'
             });
           }
         })
         .catch(() => {});
     }
-  }, [isOpen, userName]);
+  }, [isOpen]);
 
-  // Poll Stripe Checkout Session status when a live Stripe Hosted Checkout session is active
+  // Read-only poll for Stripe Hosted Checkout session completion.
+  // Actual Slyd+ entitlement activation happens strictly via the signed server webhook.
   useEffect(() => {
     if (!isOpen || !hostedSessionInfo?.sessionId) return;
     let cancelled = false;
     const interval = setInterval(async () => {
       try {
-        const res = await fetch(
-          `/api/billing/verify-session?session_id=${encodeURIComponent(hostedSessionInfo.sessionId)}&plan=${encodeURIComponent(hostedSessionInfo.planId)}`
+        const res = await authFetch(
+          `/api/billing/verify-session?session_id=${encodeURIComponent(hostedSessionInfo.sessionId)}`
         );
         const data = await res.json();
         if (!cancelled && data?.verified) {
           clearInterval(interval);
           const planObj = PLANS.find(p => p.id === hostedSessionInfo.planId) || PLANS[1];
           const result: UpgradePaymentResult = {
-            transactionId: data.transactionId || hostedSessionInfo.sessionId,
+            transactionId: hostedSessionInfo.sessionId,
             planId: planObj.id,
-            amount: data.amount || planObj.price,
+            amount: planObj.price,
             paymentMethod: 'stripe_link',
-            premiumSince: data.premiumSince || Date.now(),
-            premiumExpiresAt: data.premiumExpiresAt || Date.now() + planObj.durationDays * 86400000
+            premiumSince: Date.now(),
+            premiumExpiresAt: Date.now() + planObj.durationDays * 86400000
           };
           setCompletedResult(result);
           setHostedSessionInfo(null);
@@ -248,7 +227,7 @@ const PremiumPaywall: React.FC<PremiumPaywallProps> = ({
           setStep('success');
         }
       } catch {
-        // Ignore transient network errors while polling
+        // Ignore transient polling errors
       }
     }, 3000);
     return () => {
@@ -265,175 +244,52 @@ const PremiumPaywall: React.FC<PremiumPaywallProps> = ({
     setErrorMsg(null);
     setIsStartingStripeHosted(true);
     try {
-      const res = await fetch('/api/billing/create-stripe-session', {
+      const res = await authFetch('/api/billing/create-stripe-session', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          userId,
-          userEmail,
-          userName,
-          planId: selectedPlan.id,
-          originUrl: window.location.origin
+          planId: selectedPlan.id
         })
       });
-      const data = await res.json();
-      if (data?.checkoutUrl) {
-        if (data.sessionId) {
-          setHostedSessionInfo({
-            checkoutUrl: data.checkoutUrl,
-            sessionId: data.sessionId,
-            planId: selectedPlan.id
-          });
-        }
-        // Stripe Checkout forbids framing (X-Frame-Options: DENY), so if inside an iframe open via anchor target="_blank"
-        const inIframe = (() => {
-          try {
-            return window.self !== window.top;
-          } catch {
-            return true;
-          }
-        })();
-        if (inIframe) {
-          const link = document.createElement('a');
-          link.href = data.checkoutUrl;
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
-        } else {
-          window.location.href = data.checkoutUrl;
-        }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.checkoutUrl) {
+        setErrorMsg(data.error || 'Stripe Hosted Checkout is temporarily unavailable. Please try again later.');
         return;
       }
-      setStep('checkout');
+      if (data.sessionId) {
+        setHostedSessionInfo({
+          checkoutUrl: data.checkoutUrl,
+          sessionId: data.sessionId,
+          planId: selectedPlan.id
+        });
+      }
+      const inIframe = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+      if (inIframe) {
+        const link = document.createElement('a');
+        link.href = data.checkoutUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      } else {
+        window.location.href = data.checkoutUrl;
+      }
     } catch {
-      setStep('checkout');
+      setErrorMsg('Unable to connect to secure Stripe checkout. Please try again.');
     } finally {
       setIsStartingStripeHosted(false);
     }
   };
 
-  const formatCardNumber = (val: string) => {
-    const digits = val.replace(/\D/g, '').slice(0, 16);
-    return digits.replace(/(\d{4})(?=\d)/g, '$1 ');
-  };
-
-  const formatExpiry = (val: string) => {
-    const digits = val.replace(/\D/g, '').slice(0, 4);
-    if (digits.length >= 3) {
-      return `${digits.slice(0, 2)}/${digits.slice(2)}`;
-    }
-    return digits;
-  };
-
-  const handleCompletePayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-
-    const rawCard = cardNumber.replace(/\s+/g, '');
-    if (rawCard.length < 13) {
-      setErrorMsg('Please enter a valid 16-digit card number.');
-      return;
-    }
-    if (!/^\d{2}\/\d{2}$/.test(expiry)) {
-      setErrorMsg('Please enter a valid expiration date (MM/YY).');
-      return;
-    }
-    if (cvc.length < 3) {
-      setErrorMsg('Please enter a valid 3 or 4-digit security code.');
-      return;
-    }
-    if (!cardholderName.trim()) {
-      setErrorMsg('Please enter the cardholder name.');
-      return;
-    }
-
-    setIsProcessing(true);
-
-    try {
-      let paymentMethodId: string | undefined;
-      if (stripeConfig.stripePublishableKey) {
-        try {
-          const [expMonth, expYearShort] = expiry.split('/');
-          const expYear = expYearShort.length === 2 ? `20${expYearShort}` : expYearShort;
-          const pmForm = new URLSearchParams();
-          pmForm.append('type', 'card');
-          pmForm.append('card[number]', rawCard);
-          pmForm.append('card[exp_month]', expMonth);
-          pmForm.append('card[exp_year]', expYear);
-          pmForm.append('card[cvc]', cvc);
-          pmForm.append('billing_details[name]', cardholderName.trim());
-          if (userEmail && userEmail.includes('@')) {
-            pmForm.append('billing_details[email]', userEmail);
-          }
-          if (billingZip.trim()) {
-            pmForm.append('billing_details[address][postal_code]', billingZip.trim());
-          }
-          const pmRes = await fetch('https://api.stripe.com/v1/payment_methods', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${stripeConfig.stripePublishableKey}`,
-              'Content-Type': 'application/x-www-form-urlencoded'
-            },
-            body: pmForm.toString()
-          });
-          const pmData = await pmRes.json();
-          if (pmRes.ok && pmData?.id) {
-            paymentMethodId = pmData.id;
-          }
-        } catch {
-          // Proceed with backend PaymentIntent processing
-        }
-      }
-
-      const response = await fetch('/api/billing/checkout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          userId,
-          userEmail,
-          userName,
-          planId: selectedPlan.id,
-          paymentMethod: 'stripe_card',
-          paymentMethodId,
-          cardDetails: {
-            cardholderName: cardholderName.trim(),
-            cardNumber: rawCard,
-            expiry,
-            cvc,
-            billingZip
-          }
-        })
-      });
-
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Payment verification failed. Please check your details.');
-      }
-
-      const result: UpgradePaymentResult = {
-        transactionId: data.transactionId,
-        planId: selectedPlan.id,
-        amount: selectedPlan.price,
-        paymentMethod: 'stripe_card',
-        premiumSince: data.premiumSince || Date.now(),
-        premiumExpiresAt: data.premiumExpiresAt || (Date.now() + selectedPlan.durationDays * 86400000)
-      };
-
-      setCompletedResult(result);
-      await onUpgrade(result);
-      setStep('success');
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Unable to process payment right now. Please try again.');
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
   return (
     <div className="fixed inset-0 z-[130] flex items-center justify-center p-3 sm:p-4 animate-in fade-in duration-200">
-      <div className="absolute inset-0 bg-black/85 backdrop-blur-md" onClick={isProcessing ? undefined : onClose} />
+      <div className="absolute inset-0 bg-black/85 backdrop-blur-md" onClick={onClose} />
 
       <div className="relative w-full max-w-md max-h-[92dvh] bg-slate-950 border border-slate-800 rounded-[2.25rem] shadow-2xl overflow-y-auto overflow-x-hidden no-scrollbar z-10 flex flex-col">
         {/* Top Ambient Glow */}
@@ -442,31 +298,18 @@ const PremiumPaywall: React.FC<PremiumPaywallProps> = ({
 
         {/* Header Bar */}
         <div className="sticky top-0 z-20 flex items-center justify-between px-6 pt-5 pb-3 bg-slate-950/90 backdrop-blur-md border-b border-slate-900">
-          {step === 'checkout' ? (
-            <button
-              type="button"
-              onClick={() => { setStep('overview'); setErrorMsg(null); }}
-              disabled={isProcessing}
-              className="flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-white py-1.5 px-2.5 rounded-xl bg-slate-900 border border-slate-800 transition-colors"
-            >
-              <ChevronLeft className="w-4 h-4 text-sky-400" />
-              <span>Plans</span>
-            </button>
-          ) : (
-            <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center shadow-md shadow-sky-500/20">
-                <Crown className="w-4 h-4 text-white" />
-              </div>
-              <span className="text-sm font-black tracking-tight text-white font-display">
-                SLYD<span className="text-sky-400">+</span> UNLIMITED
-              </span>
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center shadow-md shadow-sky-500/20">
+              <Crown className="w-4 h-4 text-white" />
             </div>
-          )}
+            <span className="text-sm font-black tracking-tight text-white font-display">
+              SLYD<span className="text-sky-400">+</span> UNLIMITED
+            </span>
+          </div>
 
           <button
             type="button"
             onClick={onClose}
-            disabled={isProcessing}
             className="p-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white border border-slate-800 transition-colors"
             aria-label="Close paywall"
           >
@@ -629,170 +472,34 @@ const PremiumPaywall: React.FC<PremiumPaywallProps> = ({
                   </div>
                 )}
 
+                {errorMsg && (
+                  <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 flex items-start gap-2.5 text-red-300 text-xs">
+                    <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                    <span>{errorMsg}</span>
+                  </div>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setStep('checkout')}
-                  className="w-full py-4 px-6 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white font-black text-xs rounded-2xl shadow-lg shadow-sky-500/25 flex items-center justify-center gap-2 active:scale-[0.99] transition-all whitespace-nowrap"
+                  disabled={isStartingStripeHosted}
+                  onClick={handleLaunchStripeHostedCheckout}
+                  className="w-full py-4 px-6 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 disabled:opacity-50 text-white font-black text-xs rounded-2xl shadow-lg shadow-sky-500/25 flex items-center justify-center gap-2 active:scale-[0.99] transition-all whitespace-nowrap"
                 >
-                  <Crown className="w-4 h-4" />
-                  <span>Get Slyd+ — ${selectedPlan.price.toFixed(2)}</span>
+                  <Lock className="w-4 h-4" />
+                  <span>
+                    {isStartingStripeHosted
+                      ? 'Opening Secure Stripe Checkout...'
+                      : `Continue to Stripe Checkout — $${selectedPlan.price.toFixed(2)}`}
+                  </span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
 
-                {(stripeConfig.stripeConfigured || stripeConfig.stripePaymentLink) && (
-                  <button
-                    type="button"
-                    disabled={isStartingStripeHosted}
-                    onClick={handleLaunchStripeHostedCheckout}
-                    className="w-full py-3.5 px-5 bg-cyan-400/15 hover:bg-cyan-400/25 border border-cyan-400/40 text-cyan-200 font-black text-xs rounded-2xl flex items-center justify-center gap-2 active:scale-[0.99] transition-all whitespace-nowrap"
-                  >
-                    <Lock className="w-3.5 h-3.5 text-cyan-400" />
-                    <span>
-                      {isStartingStripeHosted
-                        ? 'Opening Express Upgrade...'
-                        : `Upgrade Now (${selectedPlan.name} · $${selectedPlan.price.toFixed(2)})`}
-                    </span>
-                    <ArrowRight className="w-4 h-4 text-cyan-400" />
-                  </button>
-                )}
-
                 <div className="flex items-center justify-center gap-2 text-[11px] text-slate-400 pt-0.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                  <span>Encrypted 256-bit billing · Cancel anytime</span>
+                  <span>Powered by Stripe Hosted Checkout · No card data touches SLYD servers</span>
                 </div>
               </div>
             </>
-          )}
-
-          {step === 'checkout' && (
-            <form onSubmit={handleCompletePayment} className="space-y-5">
-              {/* Order Summary Header */}
-              <div className="p-4 rounded-2xl bg-slate-900/80 border border-cyan-500/30 flex items-center justify-between">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-white">Slyd+ {selectedPlan.name} Membership</span>
-                    <span className="px-2 py-0.5 rounded bg-cyan-400/20 border border-cyan-400/40 text-cyan-300 text-[9px] font-black uppercase tracking-wider">
-                      VIP
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    Encrypted Credit / Debit Card Upgrade
-                  </div>
-                </div>
-                <div className="text-right">
-                  <div className="text-lg font-black text-cyan-300 tabular-nums">${selectedPlan.price.toFixed(2)}</div>
-                  <div className="text-[10px] text-slate-500">USD Total</div>
-                </div>
-              </div>
-
-              <div className="space-y-3.5">
-                <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1.5">
-                    Cardholder Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={cardholderName}
-                    onChange={e => setCardholderName(e.target.value)}
-                    placeholder="Name on card"
-                    className="w-full px-3.5 py-3 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-300 mb-1.5">
-                    Card Number
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      value={cardNumber}
-                      onChange={e => setCardNumber(formatCardNumber(e.target.value))}
-                      placeholder="4242 •••• •••• 4242"
-                      className="w-full px-3.5 py-3 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs font-mono tabular-nums placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-                    />
-                    <CreditCard className="w-4 h-4 text-slate-500 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1.5">
-                      Expiry
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      value={expiry}
-                      onChange={e => setExpiry(formatExpiry(e.target.value))}
-                      placeholder="MM/YY"
-                      className="w-full px-3 py-3 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs font-mono tabular-nums placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1.5">
-                      CVC
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      maxLength={4}
-                      value={cvc}
-                      onChange={e => setCvc(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="123"
-                      className="w-full px-3 py-3 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs font-mono tabular-nums placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1.5">
-                      ZIP / Postal
-                    </label>
-                    <input
-                      type="text"
-                      value={billingZip}
-                      onChange={e => setBillingZip(e.target.value.slice(0, 10))}
-                      placeholder="10001"
-                      className="w-full px-3 py-3 rounded-xl bg-slate-900 border border-slate-800 text-white text-xs font-mono tabular-nums placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {errorMsg && (
-                <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 flex items-start gap-2.5 text-red-300 text-xs">
-                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={isProcessing}
-                className="w-full py-4 px-6 bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 disabled:opacity-50 text-white font-black text-xs rounded-2xl shadow-lg shadow-sky-500/25 flex items-center justify-center gap-2 transition-all whitespace-nowrap"
-              >
-                {isProcessing ? (
-                  <>
-                    <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    <span>Activating Slyd+...</span>
-                  </>
-                ) : (
-                  <>
-                    <Crown className="w-4 h-4" />
-                    <span>Get Slyd+ (${selectedPlan.price.toFixed(2)})</span>
-                  </>
-                )}
-              </button>
-
-              <div className="flex items-center justify-center gap-2 text-[11px] text-slate-500">
-                <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
-                <span>256-bit encrypted checkout · Instant Slyd+ activation</span>
-              </div>
-            </form>
           )}
 
           {step === 'success' && (

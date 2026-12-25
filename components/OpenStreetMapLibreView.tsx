@@ -54,10 +54,10 @@ const MAP_STYLES = {
   osm_standard: {
     name: 'OpenStreetMap Standard',
     style: {
-      version: 8,
+      version: 8 as const,
       sources: {
         'osm-tiles': {
-          type: 'raster',
+          type: 'raster' as const,
           tiles: [
             'https://a.tile.openstreetmap.org/{z}/{x}/{y}.png',
             'https://b.tile.openstreetmap.org/{z}/{x}/{y}.png',
@@ -70,7 +70,7 @@ const MAP_STYLES = {
       layers: [
         {
           id: 'osm-tiles-layer',
-          type: 'raster',
+          type: 'raster' as const,
           source: 'osm-tiles',
           minzoom: 0,
           maxzoom: 19
@@ -80,40 +80,15 @@ const MAP_STYLES = {
   }
 };
 
-// Singleton script loader for MapLibre GL JS & CSS
-let maplibreScriptPromise: Promise<any> | null = null;
-function loadMapLibreGL(): Promise<any> {
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import { createSafeProfileMarkerElement } from '../src/lib/safeUrl';
+
+// SEC-018 / DEC-014: MapLibre is bundled via npm (no unpinned unpkg CDN script).
+function loadMapLibreGL(): Promise<typeof maplibregl> {
   if (typeof window === 'undefined') return Promise.reject(new Error('Window unavailable'));
-  if ((window as any).maplibregl) return Promise.resolve((window as any).maplibregl);
-
-  if (!maplibreScriptPromise) {
-    maplibreScriptPromise = new Promise((resolve, reject) => {
-      // Inject CSS
-      if (!document.getElementById('maplibre-gl-css')) {
-        const link = document.createElement('link');
-        link.id = 'maplibre-gl-css';
-        link.rel = 'stylesheet';
-        link.href = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css';
-        document.head.appendChild(link);
-      }
-
-      // Inject JS
-      const script = document.createElement('script');
-      script.id = 'maplibre-gl-js';
-      script.src = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js';
-      script.async = true;
-      script.onload = () => {
-        resolve((window as any).maplibregl);
-      };
-      script.onerror = (err) => {
-        maplibreScriptPromise = null;
-        reject(err);
-      };
-      document.body.appendChild(script);
-    });
-  }
-
-  return maplibreScriptPromise;
+  (window as any).maplibregl = maplibregl;
+  return Promise.resolve(maplibregl);
 }
 
 export const OpenStreetMapLibreView: React.FC<OpenStreetMapLibreViewProps> = ({
@@ -337,30 +312,14 @@ export const OpenStreetMapLibreView: React.FC<OpenStreetMapLibreViewProps> = ({
       const isOnline = isUserTrulyOnline(p);
       const isVerified = Boolean(p.isVerified);
 
-      const el = document.createElement('div');
-      el.className = 'cursor-pointer select-none transition-transform duration-200 hover:scale-110 active:scale-95';
-      el.style.width = isSelected ? '56px' : '44px';
-      el.style.height = isSelected ? '56px' : '44px';
-
-      el.innerHTML = `
-        <div class="relative w-full h-full rounded-2xl overflow-hidden border-2 shadow-2xl transition-all ${
-          isSelected 
-            ? 'border-sky-400 ring-4 ring-sky-500/40 scale-105' 
-            : 'border-slate-800 hover:border-sky-400/80'
-        } bg-slate-900">
-          <img src="${p.imageUrl}" alt="${p.name}" class="w-full h-full object-cover" />
-          ${
-            isOnline 
-              ? '<span class="absolute bottom-1 right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 border border-slate-950 shadow-[0_0_8px_#34d399] animate-pulse"></span>' 
-              : ''
-          }
-          ${
-            isVerified 
-              ? '<span class="absolute top-1 left-1 w-3.5 h-3.5 rounded-md bg-sky-500 text-white flex items-center justify-center text-[8px] font-black shadow-md">✓</span>' 
-              : ''
-          }
-        </div>
-      `;
+      // SEC-005: Build profile marker via safe DOM APIs (ZERO innerHTML / XSS sinks)
+      const el = createSafeProfileMarkerElement({
+        name: p.name,
+        imageUrl: p.imageUrl,
+        isSelected,
+        isOnline,
+        isVerified
+      });
 
       el.addEventListener('click', (e) => {
         e.stopPropagation();
